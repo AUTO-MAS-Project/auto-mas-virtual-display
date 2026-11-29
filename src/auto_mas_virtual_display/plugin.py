@@ -34,18 +34,6 @@ class VirtualDisplayConfig(PluginConfig):
     Display: DisplayFields = Field(default_factory=DisplayFields)
 
 
-def _legacy_display() -> object:
-    return getattr(Config.setting, "Display", None)
-
-
-def _legacy_values() -> tuple[bool, str]:
-    legacy = _legacy_display()
-    return (
-        bool(getattr(legacy, "IfEnableVirtualDisplay", False)),
-        str(getattr(legacy, "VirtualDisplayMode", DEFAULT_MODE)),
-    )
-
-
 class VirtualDisplayPlugin(ExtensionPlugin):
     """Own the guard lifecycle while keeping the host driver contract shared."""
 
@@ -54,26 +42,32 @@ class VirtualDisplayPlugin(ExtensionPlugin):
         "task.before_auto_proxy:virtual_display": "ensure_auto_proxy",
     }
 
-    async def pre_enable(self) -> None:
-        if virtual_display.is_running():
-            raise RuntimeError("宿主虚拟显示器守卫仍在运行，拒绝重复接管")
+    @property
+    def _display(self) -> VirtualDisplayConfig.DisplayFields:
+        return cast(VirtualDisplayConfig, self.config).Display
+
+    def _settings(self) -> tuple[bool, str]:
+        return self._display.IfEnableVirtualDisplay, self._display.VirtualDisplayMode
 
     async def on_enable(self) -> None:
-        config = cast(VirtualDisplayConfig, self.config)
-        enabled, mode = _legacy_values()
-        target = config.Display
-        if (
-            target.IfEnableVirtualDisplay is False
-            and target.VirtualDisplayMode == DEFAULT_MODE
-            and (enabled or mode != DEFAULT_MODE)
-        ):
-            target.IfEnableVirtualDisplay = enabled
-            target.VirtualDisplayMode = mode
-            await config.commit()
-        await virtual_display.start(
-            enabled=target.IfEnableVirtualDisplay,
-            mode=target.VirtualDisplayMode,
+        legacy = Config.setting.Display
+        defaults = type(legacy)()
+        migrate = (
+            legacy.IfEnableVirtualDisplay != defaults.IfEnableVirtualDisplay
+            or legacy.VirtualDisplayMode != defaults.VirtualDisplayMode
         )
+        if migrate:
+            target = self._display
+            target.IfEnableVirtualDisplay = legacy.IfEnableVirtualDisplay
+            target.VirtualDisplayMode = legacy.VirtualDisplayMode
+            await cast(VirtualDisplayConfig, self.config).commit()
+        # 宿主守卫已在运行时直接接管，设置来源换成本插件配置，每轮现读。
+        # 必须先接管再清旧设置，否则中间一轮巡检会按「已关闭」拆掉正在用的屏。
+        await virtual_display.start(self._settings)
+        if migrate:
+            legacy.IfEnableVirtualDisplay = defaults.IfEnableVirtualDisplay
+            legacy.VirtualDisplayMode = defaults.VirtualDisplayMode
+            await Config.setting.commit()
 
     async def on_disable(self) -> None:
         await virtual_display.stop()
@@ -82,11 +76,7 @@ class VirtualDisplayPlugin(ExtensionPlugin):
         await virtual_display.stop()
 
     async def ensure_auto_proxy(self) -> None:
-        config = cast(VirtualDisplayConfig, self.config)
-        await virtual_display.ensure_now(
-            enabled=config.Display.IfEnableVirtualDisplay,
-            mode=config.Display.VirtualDisplayMode,
-        )
+        await virtual_display.ensure_now()
 
     @plugin_route("/status", methods=("GET",))
     async def status(self):
@@ -94,8 +84,7 @@ class VirtualDisplayPlugin(ExtensionPlugin):
 
     @plugin_route("/check", methods=("POST",))
     async def check(self):
-        config = cast(VirtualDisplayConfig, self.config)
-        return await virtual_display.check(mode=config.Display.VirtualDisplayMode)
+        return await virtual_display.check(mode=self._display.VirtualDisplayMode)
 
     @plugin_route("/detach", methods=("POST",))
     async def detach(self):
